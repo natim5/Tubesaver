@@ -298,7 +298,6 @@ app.get("/api/health", (req, res) => {
         status: "ok",
         service: "TubeSaver",
         ytdlp: true,
-        ytdlpVersion: ytDlpVersion || "checking",
         jsRuntime: "node",
         nodeVersion: process.version,
         time: new Date().toISOString()
@@ -440,262 +439,6 @@ function buildCookieOptions() {
     }
 
     return {};
-}
-
-// -------------------------
-// Keep yt-dlp up to date
-// -------------------------
-//
-// youtube-dl-exec only downloads yt-dlp during npm install, so a
-// cached build can keep an old binary long after YouTube changed its
-// player. Old binaries fail with "Requested format is not available"
-// or "Sign in to confirm you're not a bot". We keep a copy in a
-// writable cache directory (refreshing the bundled one when possible)
-// and update it on startup or after a failed download.
-
-const ytDlpCacheDir =
-    process.env.YTDLP_CACHE_DIR ||
-    path.join(os.tmpdir(), "tubesaver-ytdlp");
-
-const ytDlpAssetName =
-    process.platform === "win32"
-        ? "yt-dlp.exe"
-        : "yt-dlp";
-
-const ytDlpCachePath =
-    path.join(ytDlpCacheDir, ytDlpAssetName);
-
-const ytDlpReleaseUrl =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest";
-
-const ytDlpDownloadUrl =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/" +
-    ytDlpAssetName;
-
-const configuredYtDlpPath =
-    (process.env.YTDLP_PATH || "").trim();
-
-let ytDlpBinary =
-    configuredYtDlpPath && fs.existsSync(configuredYtDlpPath)
-        ? configuredYtDlpPath
-        : (fs.existsSync(ytDlpCachePath)
-            ? ytDlpCachePath
-            : youtubeDl.constants.YOUTUBE_DL_PATH);
-
-let ytDlpVersion = null;
-
-let ytDlpRefreshPromise = null;
-
-let ytDlpLastRefreshAt = 0;
-
-function probeYtDlpBinary(binary) {
-    return new Promise(resolve => {
-        let child;
-
-        try {
-            child = spawn(
-                binary,
-                ["--version"],
-                { windowsHide: true }
-            );
-        } catch (error) {
-            resolve(null);
-            return;
-        }
-
-        let output = "";
-
-        const timer =
-            setTimeout(() => {
-                try {
-                    child.kill("SIGKILL");
-                } catch (error) {
-                    // Ignore.
-                }
-            }, 8000);
-
-        child.stdout.on("data", chunk => {
-            output += chunk.toString();
-        });
-
-        child.on("error", () => {
-            clearTimeout(timer);
-            resolve(null);
-        });
-
-        child.on("close", code => {
-            clearTimeout(timer);
-
-            const version =
-                output.trim().split(/\s+/)[0] || "";
-
-            resolve(
-                code === 0 &&
-                /^\d{4}\.\d{2}\.\d{2}/.test(version)
-                    ? version
-                    : null
-            );
-        });
-    });
-}
-
-async function getLatestYtDlpVersion() {
-    // Ask GitHub where "latest" points instead of using the API so
-    // we do not run into the unauthenticated rate limit.
-    const response = await axios.get(
-        ytDlpReleaseUrl,
-        {
-            maxRedirects: 0,
-            timeout: 8000,
-            validateStatus:
-                status => status >= 200 && status < 400,
-            headers: {
-                "User-Agent": "TubeSaver"
-            }
-        }
-    );
-
-    const location =
-        String(response.headers?.location || "");
-
-    const match =
-        location.match(/\/tag\/([^/?#]+)/);
-
-    return match
-        ? decodeURIComponent(match[1])
-        : null;
-}
-
-async function downloadLatestYtDlp() {
-    await fs.promises.mkdir(
-        ytDlpCacheDir,
-        { recursive: true }
-    );
-
-    const tempPath =
-        `${ytDlpCachePath}.download-${process.pid}-${Date.now()}`;
-
-    try {
-        const response = await axios.get(
-            ytDlpDownloadUrl,
-            {
-                responseType: "arraybuffer",
-                timeout: 45000,
-                maxContentLength: 100 * 1024 * 1024,
-                maxBodyLength: 100 * 1024 * 1024,
-                headers: {
-                    "User-Agent": "TubeSaver"
-                }
-            }
-        );
-
-        const data =
-            Buffer.from(response.data);
-
-        if (data.length < 50000) {
-            throw new Error(
-                "Downloaded yt-dlp binary is too small."
-            );
-        }
-
-        await fs.promises.writeFile(
-            tempPath,
-            data,
-            { mode: 0o755 }
-        );
-
-        await fs.promises
-            .chmod(tempPath, 0o755)
-            .catch(() => {});
-
-        const version =
-            await probeYtDlpBinary(tempPath);
-
-        if (!version) {
-            throw new Error(
-                "Downloaded yt-dlp binary could not be executed."
-            );
-        }
-
-        await fs.promises.rename(
-            tempPath,
-            ytDlpCachePath
-        );
-
-        ytDlpBinary = ytDlpCachePath;
-        ytDlpVersion = version;
-
-        console.log(
-            `yt-dlp updated to ${version} (${ytDlpCachePath})`
-        );
-
-        return version;
-    } catch (error) {
-        await fs.promises
-            .rm(tempPath, { force: true })
-            .catch(() => {});
-
-        throw error;
-    }
-}
-
-async function refreshYtDlp({ force = false } = {}) {
-    const now = Date.now();
-
-    // Avoid hitting GitHub on every request. A forced check (after a
-    // failed download) is still limited to once a minute.
-    const minInterval =
-        force ? 60 * 1000 : 5 * 60 * 1000;
-
-    if (now - ytDlpLastRefreshAt < minInterval) {
-        return false;
-    }
-
-    if (ytDlpRefreshPromise) {
-        return ytDlpRefreshPromise;
-    }
-
-    ytDlpRefreshPromise = (async () => {
-        try {
-            const latest =
-                await getLatestYtDlpVersion();
-
-            if (!latest) {
-                return false;
-            }
-
-            const current =
-                await probeYtDlpBinary(ytDlpBinary);
-
-            if (current) {
-                ytDlpVersion = current;
-            }
-
-            if (current === latest) {
-                return false;
-            }
-
-            console.log(
-                `Updating yt-dlp: ${current || "missing"} -> ${latest}`
-            );
-
-            await downloadLatestYtDlp();
-
-            return true;
-        } catch (error) {
-            console.warn(
-                "yt-dlp update check failed:",
-                error.message
-            );
-
-            return false;
-        } finally {
-            ytDlpLastRefreshAt = Date.now();
-            ytDlpRefreshPromise = null;
-        }
-    })();
-
-    return ytDlpRefreshPromise;
 }
 
 // -------------------------
@@ -974,7 +717,8 @@ function runYtDlp(url, options = {}, job) {
         ]
     };
 
-    const binary = ytDlpBinary;
+    const binary =
+        youtubeDl.constants.YOUTUBE_DL_PATH;
 
     const args = [
         ...youtubeDl.args(flags),
@@ -1066,21 +810,6 @@ function isBotProtectionError(error) {
     );
 }
 
-function resetJobProgress(job, phase) {
-    if (!job) {
-        return;
-    }
-
-    job.percent = 0;
-    job.fileIndex = 0;
-    job.destinations = 0;
-    job.speed = "";
-    job.eta = "";
-    job.status = "downloading";
-    job.phase = phase;
-    job.updatedAt = Date.now();
-}
-
 async function downloadWithFallback(url, options, job) {
     try {
         return await runYtDlp(url, options, job);
@@ -1090,49 +819,20 @@ async function downloadWithFallback(url, options, job) {
         }
 
         console.warn(
-            "Primary yt-dlp attempt failed; " +
-            "checking for a newer yt-dlp..."
+            "Primary YouTube client was blocked; " +
+            "retrying with the mweb fallback client..."
         );
 
-        // Old yt-dlp releases are the most common cause of
-        // "Requested format is not available" / bot errors. Update
-        // first, then retry the normal client before falling back.
-        const updated =
-            await refreshYtDlp({ force: true });
-
-        if (updated) {
-            resetJobProgress(
-                job,
-                "Retrying with updated yt-dlp…"
-            );
-
-            try {
-                return await runYtDlp(
-                    url,
-                    options,
-                    job
-                );
-            } catch (retryError) {
-                if (!isBotProtectionError(retryError)) {
-                    throw retryError;
-                }
-
-                console.warn(
-                    "Updated yt-dlp client was blocked; " +
-                    "retrying with the mweb fallback client..."
-                );
-            }
-        } else {
-            console.warn(
-                "Primary YouTube client was blocked; " +
-                "retrying with the mweb fallback client..."
-            );
+        if (job) {
+            job.percent = 0;
+            job.fileIndex = 0;
+            job.destinations = 0;
+            job.speed = "";
+            job.eta = "";
+            job.status = "downloading";
+            job.phase = "Retrying with fallback client…";
+            job.updatedAt = Date.now();
         }
-
-        resetJobProgress(
-            job,
-            "Retrying with fallback client…"
-        );
 
         return await runYtDlp(
             url,
@@ -1590,16 +1290,5 @@ app.listen(
                 "yt-dlp cookies: none (set YTDLP_COOKIES_FROM_BROWSER to enable)"
             );
         }
-
-        // Refresh yt-dlp in the background so a stale binary from
-        // the build image is replaced with the latest release.
-        refreshYtDlp().then(() => {
-            console.log(
-                `yt-dlp binary: ${ytDlpBinary}` +
-                (ytDlpVersion
-                    ? ` (version ${ytDlpVersion})`
-                    : "")
-            );
-        });
     }
 );
